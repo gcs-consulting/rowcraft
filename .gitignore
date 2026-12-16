@@ -1,0 +1,35 @@
+# Build output (several GB; rebuilt with `cargo build`)
+/target/
+
+# Packaged apps and installers (rebuilt with installer/*/build.sh;
+# share them as GitHub release downloads instead of committing them)
+/dist/
+
+# Local test screenshots, sample databases and test settings
+/shots/
+
+# Never commit saved connection settings or secrets
+connections.json
+connections.json.tmp
+.env
+.env.*
+*.pem
+*.key
+*.p12
+
+# Local databases
+*.sqlite
+*.sqlite3
+*.db
+*.db3
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Editor and OS clutter
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
+Thumbs.db
