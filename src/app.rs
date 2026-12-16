@@ -8,11 +8,13 @@ use crate::grid::{Grid, GridAction, NULL_MARK};
 use crate::sql;
 use crate::store::{self, Kind, SavedConnection};
 use crate::theme;
+use crate::update;
 use egui::{Align, Align2, Color32, FontId, Key, KeyboardShortcut, Layout, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 static EXIT_CODE: AtomicU8 = AtomicU8::new(0);
@@ -144,6 +146,14 @@ pub struct RowcraftApp {
     saved: Vec<SavedConnection>,
     show_history: bool,
     history_filter: String,
+    // Update checking.
+    update_rx: Option<Receiver<update::Outcome>>,
+    /// A newer release, once one is known.
+    update: Option<update::Release>,
+    /// The running check was asked for, so its answer is shown even when there's nothing new.
+    update_manual: bool,
+    show_update: bool,
+    update_msg: Option<String>,
     // Screenshot mode.
     screenshot: Option<PathBuf>,
     frame: u64,
@@ -238,6 +248,11 @@ impl RowcraftApp {
             saved: Vec::new(),
             show_history: false,
             history_filter: String::new(),
+            update_rx: None,
+            update: None,
+            update_manual: false,
+            show_update: false,
+            update_msg: None,
             screenshot,
             frame: 0,
             shot_done: Arc::new(AtomicBool::new(false)),
@@ -297,6 +312,10 @@ impl RowcraftApp {
                 app.run_console(0);
             }
         }
+        if app.screenshot.is_none() {
+            let ctx = cc.egui_ctx.clone();
+            app.update_rx = update::check(false, move || ctx.request_repaint());
+        }
         if app.status.is_empty() {
             app.status = match app.sources.len() {
                 0 if !app.saved.is_empty() => "Double-click a saved connection to connect".into(),
@@ -305,6 +324,98 @@ impl RowcraftApp {
             };
         }
         app
+    }
+
+    fn check_for_updates(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_some() && self.update_manual {
+            return;
+        }
+        let ctx = ctx.clone();
+        self.update_manual = true;
+        self.update_msg = Some("Checking for updates…".into());
+        self.show_update = true;
+        self.update_rx = update::check(true, move || ctx.request_repaint());
+    }
+
+    /// Take the background check's answer once it has arrived.
+    fn poll_update(&mut self) {
+        let Some(rx) = &self.update_rx else { return };
+        let outcome = match rx.try_recv() {
+            Ok(o) => o,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => update::Outcome::Failed("The update check stopped unexpectedly".into()),
+        };
+        self.update_rx = None;
+        let manual = std::mem::take(&mut self.update_manual);
+        match outcome {
+            update::Outcome::Available(r) => {
+                self.status = format!("Rowcraft {} is available", r.version);
+                self.log(LogKind::Info, format!("[{}] Rowcraft {} is available (this is {})", now_stamp(), r.version, update::CURRENT));
+                self.update = Some(r);
+                self.update_msg = None;
+            }
+            update::Outcome::UpToDate if manual => {
+                self.update = None;
+                self.update_msg = Some(format!("Rowcraft {} is the latest version.", update::CURRENT));
+            }
+            update::Outcome::Failed(e) if manual => self.update_msg = Some(format!("Couldn't check for updates: {e}")),
+            // A quiet automatic check: nothing new, or offline.
+            _ => {}
+        }
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_update {
+            return;
+        }
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new("Software Update").id(egui::Id::unique("update_dialog")).open(&mut open).collapsible(false).resizable(false).default_width(380.0).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            if let Some(r) = self.update.clone() {
+                ui.label(RichText::new(format!("Rowcraft {} is available", r.version)).strong().color(theme::TEXT_BRIGHT));
+                ui.label(RichText::new(format!("You have {}.", update::CURRENT)).color(theme::TEXT_DIM));
+                if !r.notes.is_empty() {
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        ui.label(RichText::new(&r.notes).color(theme::TEXT));
+                    });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let label = if r.download.is_some() { "Download" } else { "Open Release Page" };
+                    if ui.button(label).clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(r.link()));
+                        close = true;
+                    }
+                    if r.download.is_some() && ui.button("Release Notes").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(&r.page));
+                    }
+                    if ui.button("Skip This Version").clicked() {
+                        update::skip(&r.version);
+                        self.update = None;
+                        self.status = format!("Rowcraft {} skipped", r.version);
+                        close = true;
+                    }
+                    if ui.button("Later").clicked() {
+                        close = true;
+                    }
+                });
+            } else {
+                ui.label(self.update_msg.as_deref().unwrap_or(""));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(self.update_rx.is_none(), egui::Button::new("Check Again")).clicked() {
+                        self.check_for_updates(ctx);
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            }
+        });
+        if !open || close {
+            self.show_update = false;
+        }
     }
 
     fn log(&mut self, kind: LogKind, text: String) {
@@ -864,6 +975,16 @@ impl RowcraftApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(r) = &self.update {
+                            let tip = format!("Rowcraft {} is available", r.version);
+                            let b = egui::Button::new(RichText::new("⬆ Update").color(theme::RUN_GREEN).size(12.0)).frame(false);
+                            if ui.add(b).on_hover_text(tip).clicked() {
+                                self.show_update = true;
+                            }
+                        } else if theme::icon_button(ui, "⟳", true, &format!("Check for Updates (Rowcraft {})", update::CURRENT)).clicked() {
+                            let ctx = ui.ctx().clone();
+                            self.check_for_updates(&ctx);
+                        }
                         if theme::icon_button(ui, "⏱", true, "Query History (⌘E)").clicked() {
                             self.show_history = !self.show_history;
                         }
@@ -1874,6 +1995,7 @@ impl eframe::App for RowcraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.screenshot_step(&ctx);
+        self.poll_update();
         self.shortcuts(&ctx);
         let mut actions = Vec::new();
 
@@ -1916,6 +2038,7 @@ impl eframe::App for RowcraftApp {
         });
 
         self.dialogs(&ctx);
+        self.update_dialog(&ctx);
         for a in actions {
             self.apply(a, &ctx);
         }

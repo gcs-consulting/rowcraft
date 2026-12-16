@@ -13,6 +13,7 @@ mod mssql;
 mod sql;
 mod store;
 mod theme;
+mod update;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -28,7 +29,8 @@ sqlserver://user:password@host:1433/database?trustServerCertificate=true
 With none, saved connections are listed (or a sample in-memory database is
 opened when nothing is saved). Saved connection details are kept in the
 settings folder (ROWCRAFT_CONFIG_DIR overrides it) and passwords only in the
-system keychain.
+system keychain. Once a day Rowcraft asks GitHub whether a newer release is
+out; set ROWCRAFT_NO_UPDATE_CHECK=1 to turn that off.
 
 Options:
   --screenshot <file.png>  draw about 120 frames, save the window as PNG, exit

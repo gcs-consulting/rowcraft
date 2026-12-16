@@ -43,6 +43,15 @@ servers are listed as "not connected" and connect on double-click. If the passwo
 saved or connecting fails, the edit dialog opens. Screenshots ignore saved connections
 unless `ROWCRAFT_CONFIG_DIR` is set.
 
+Update checking (added later, all **estimated** design choices): at startup, at most once a
+day, Rowcraft reads `https://api.github.com/repos/gcs-consulting/rowcraft/releases/latest`
+(drafts and pre-releases are excluded by GitHub) and compares the tag (`v0.2.0` or `0.2.0`)
+with `CARGO_PKG_VERSION`. The answer is cached in `update.json` in the settings folder. A
+newer version shows "⬆ Update" in the toolbar; its dialog offers Download (the release's
+`.dmg` on macOS, `.exe`/`.msi` on Windows, else the release page), Skip This Version and
+Later. The ⟳ toolbar button checks on demand. `ROWCRAFT_NO_UPDATE_CHECK` turns the automatic
+check off; screenshots never check.
+
 Scope: this Rust version connects to SQLite files, PostgreSQL servers, ClickHouse
 servers and SQL Server (the original uses Java JDBC drivers for dozens of engines). ClickHouse is reached
 over its HTTP interface; its databases appear as schemas, its table grids are read-only
