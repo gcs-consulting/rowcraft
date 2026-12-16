@@ -47,9 +47,14 @@ Update checking (added later, all **estimated** design choices): at startup, at 
 day, Rowcraft reads `https://api.github.com/repos/gcs-consulting/rowcraft/releases/latest`
 (drafts and pre-releases are excluded by GitHub) and compares the tag (`v0.2.0` or `0.2.0`)
 with `CARGO_PKG_VERSION`. The answer is cached in `update.json` in the settings folder. A
-newer version shows "⬆ Update" in the toolbar; its dialog offers Download (the release's
-`.dmg` on macOS, `.exe`/`.msi` on Windows, else the release page), Skip This Version and
-Later. The ⟳ toolbar button checks on demand. `ROWCRAFT_NO_UPDATE_CHECK` turns the automatic
+newer version shows "⬆ Update" in the toolbar; its dialog offers Install Update, Skip This
+Version and Later. Install Update downloads the release's `.dmg` (macOS) or `.exe` (Windows)
+to a temporary folder, checks it against the SHA-256 digest GitHub publishes for the asset,
+and prepares it: on macOS the image is mounted and the new `Rowcraft.app` is copied next to
+the running one and checked (signature, bundle id, version). It is installed when Rowcraft
+quits ("Restart Now" also reopens it): a shell helper swaps the bundles on macOS, and the NSIS
+setup runs with `/S /UPDATE /RELAUNCH` on Windows, waiting until `rowcraft.exe` is free.
+Running from the disk image, a translocated copy or Linux falls back to opening the download. The ⟳ toolbar button checks on demand. `ROWCRAFT_NO_UPDATE_CHECK` turns the automatic
 check off; screenshots never check.
 
 Scope: this Rust version connects to SQLite files, PostgreSQL servers, ClickHouse

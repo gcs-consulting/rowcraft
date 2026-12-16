@@ -9,6 +9,7 @@ mod app;
 mod clickhouse;
 mod db;
 mod grid;
+mod install;
 mod mssql;
 mod sql;
 mod store;

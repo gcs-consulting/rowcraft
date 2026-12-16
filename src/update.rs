@@ -26,6 +26,9 @@ pub struct Release {
     /// Installer for this platform, when the release has one.
     #[serde(default)]
     pub download: Option<String>,
+    /// GitHub's checksum of the installer ("sha256:…").
+    #[serde(default)]
+    pub digest: Option<String>,
     #[serde(default)]
     pub notes: String,
 }
@@ -108,7 +111,7 @@ fn asset_matches(name: &str) -> bool {
     if cfg!(target_os = "macos") {
         n.ends_with(".dmg")
     } else if cfg!(target_os = "windows") {
-        n.ends_with(".exe") || n.ends_with(".msi")
+        n.ends_with(".exe")
     } else {
         n.ends_with(".appimage") || n.ends_with(".deb") || n.ends_with(".tar.gz")
     }
@@ -121,15 +124,11 @@ fn parse_release(v: &serde_json::Value) -> Result<Release, String> {
         return Err(format!("The latest release tag \"{tag}\" is not a version number"));
     }
     let page = v["html_url"].as_str().map(str::to_string).unwrap_or_else(|| format!("https://github.com/{REPO}/releases/latest"));
-    let download = v["assets"].as_array().and_then(|assets| {
-        assets
-            .iter()
-            .find(|a| a["name"].as_str().is_some_and(asset_matches))
-            .and_then(|a| a["browser_download_url"].as_str())
-            .map(str::to_string)
-    });
+    let asset = v["assets"].as_array().and_then(|assets| assets.iter().find(|a| a["name"].as_str().is_some_and(asset_matches)));
+    let download = asset.and_then(|a| a["browser_download_url"].as_str()).map(str::to_string);
+    let digest = asset.and_then(|a| a["digest"].as_str()).map(str::to_string);
     let notes = v["body"].as_str().unwrap_or("").trim().to_string();
-    Ok(Release { version, page, download, notes })
+    Ok(Release { version, page, download, digest, notes })
 }
 
 /// Ask GitHub for the latest release (blocking).
@@ -216,7 +215,7 @@ mod tests {
             "html_url": "https://github.com/gcs-consulting/rowcraft/releases/tag/v0.2.0",
             "body": "Fixes\n",
             "assets": [
-                {"name": "Rowcraft-0.2.0.dmg", "browser_download_url": "https://example.com/a.dmg"},
+                {"name": "Rowcraft-0.2.0.dmg", "browser_download_url": "https://example.com/a.dmg", "digest": "sha256:abc"},
                 {"name": "Rowcraft-Setup-0.2.0.exe", "browser_download_url": "https://example.com/a.exe"}
             ]
         });
@@ -225,6 +224,7 @@ mod tests {
         assert_eq!(r.notes, "Fixes");
         if cfg!(target_os = "macos") {
             assert_eq!(r.download.as_deref(), Some("https://example.com/a.dmg"));
+            assert_eq!(r.digest.as_deref(), Some("sha256:abc"));
         } else if cfg!(target_os = "windows") {
             assert_eq!(r.download.as_deref(), Some("https://example.com/a.exe"));
         }

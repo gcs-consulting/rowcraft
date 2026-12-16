@@ -8,6 +8,7 @@ use crate::grid::{Grid, GridAction, NULL_MARK};
 use crate::sql;
 use crate::store::{self, Kind, SavedConnection};
 use crate::theme;
+use crate::install;
 use crate::update;
 use egui::{Align, Align2, Color32, FontId, Key, KeyboardShortcut, Layout, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::HashSet;
@@ -154,6 +155,12 @@ pub struct RowcraftApp {
     update_manual: bool,
     show_update: bool,
     update_msg: Option<String>,
+    /// Download and preparation of an update in progress.
+    install_job: Option<install::Job>,
+    /// An update ready to install when Rowcraft quits.
+    staged: Option<install::Staged>,
+    /// Start the new version after quitting.
+    relaunch: bool,
     // Screenshot mode.
     screenshot: Option<PathBuf>,
     frame: u64,
@@ -253,6 +260,9 @@ impl RowcraftApp {
             update_manual: false,
             show_update: false,
             update_msg: None,
+            install_job: None,
+            staged: None,
+            relaunch: false,
             screenshot,
             frame: 0,
             shot_done: Arc::new(AtomicBool::new(false)),
@@ -337,8 +347,29 @@ impl RowcraftApp {
         self.update_rx = update::check(true, move || ctx.request_repaint());
     }
 
+    /// Move a finished download into `staged`, or report why it failed.
+    fn poll_install(&mut self) {
+        let Some(job) = &self.install_job else { return };
+        match job.stage() {
+            install::Stage::Ready(st) => {
+                self.status = format!("Rowcraft {} is ready · restart to finish", st.version);
+                self.staged = Some(st);
+                self.show_update = true;
+            }
+            install::Stage::Failed(e) => {
+                self.log(LogKind::Error, format!("[{}] Update failed: {e}", now_stamp()));
+                self.update_msg = Some(format!("The update couldn't be installed: {e}"));
+                self.show_update = true;
+            }
+            install::Stage::Cancelled => self.status = "Update cancelled".into(),
+            _ => return,
+        }
+        self.install_job = None;
+    }
+
     /// Take the background check's answer once it has arrived.
     fn poll_update(&mut self) {
+        self.poll_install();
         let Some(rx) = &self.update_rx else { return };
         let outcome = match rx.try_recv() {
             Ok(o) => o,
@@ -348,6 +379,7 @@ impl RowcraftApp {
         self.update_rx = None;
         let manual = std::mem::take(&mut self.update_manual);
         match outcome {
+            update::Outcome::Available(_) if self.staged.is_some() || self.install_job.is_some() => {}
             update::Outcome::Available(r) => {
                 self.status = format!("Rowcraft {} is available", r.version);
                 self.log(LogKind::Info, format!("[{}] Rowcraft {} is available (this is {})", now_stamp(), r.version, update::CURRENT));
@@ -371,7 +403,51 @@ impl RowcraftApp {
         let mut open = true;
         let mut close = false;
         egui::Window::new("Software Update").id(egui::Id::unique("update_dialog")).open(&mut open).collapsible(false).resizable(false).default_width(380.0).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-            if let Some(r) = self.update.clone() {
+            if let Some(st) = self.staged.clone() {
+                ui.label(RichText::new(format!("Rowcraft {} is ready to install", st.version)).strong().color(theme::TEXT_BRIGHT));
+                ui.label(RichText::new("Restart now to finish, or it's installed when you quit Rowcraft.").color(theme::TEXT_DIM));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Restart Now").clicked() {
+                        self.relaunch = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        close = true;
+                    }
+                    if ui.button("Don't Install").clicked() {
+                        install::discard(&st);
+                        self.staged = None;
+                        self.status = "The downloaded update was discarded".into();
+                        close = true;
+                    }
+                    if ui.button("Later").clicked() {
+                        close = true;
+                    }
+                });
+            } else if let Some(job) = &self.install_job {
+                let stage = job.stage();
+                match &stage {
+                    install::Stage::Downloading { done, total } => {
+                        let mb = |b: u64| b as f32 / 1_048_576.0;
+                        let (frac, text) = if *total > 0 {
+                            (*done as f32 / *total as f32, format!("Downloading… {:.1} of {:.1} MB", mb(*done), mb(*total)))
+                        } else {
+                            (0.0, format!("Downloading… {:.1} MB", mb(*done)))
+                        };
+                        ui.label(text);
+                        ui.add(egui::ProgressBar::new(frac).desired_width(340.0));
+                    }
+                    _ => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Preparing the update…");
+                        });
+                    }
+                }
+                ui.add_space(8.0);
+                if matches!(stage, install::Stage::Downloading { .. }) && ui.button("Cancel").clicked() {
+                    job.cancel();
+                }
+            } else if let Some(r) = self.update.clone() {
                 ui.label(RichText::new(format!("Rowcraft {} is available", r.version)).strong().color(theme::TEXT_BRIGHT));
                 ui.label(RichText::new(format!("You have {}.", update::CURRENT)).color(theme::TEXT_DIM));
                 if !r.notes.is_empty() {
@@ -380,14 +456,31 @@ impl RowcraftApp {
                         ui.label(RichText::new(&r.notes).color(theme::TEXT));
                     });
                 }
+                if let Some(m) = &self.update_msg {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(m).color(theme::ERROR));
+                }
+                let can_install = r.download.is_some() && r.digest.is_some() && install::unsupported_reason().is_none();
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let label = if r.download.is_some() { "Download" } else { "Open Release Page" };
-                    if ui.button(label).clicked() {
-                        ctx.open_url(egui::OpenUrl::new_tab(r.link()));
-                        close = true;
+                    if can_install {
+                        if ui.button("Install Update").clicked() {
+                            let wake = ctx.clone();
+                            self.update_msg = None;
+                            self.install_job = Some(install::start(r.clone(), move || wake.request_repaint()));
+                        }
+                    } else {
+                        let label = if r.download.is_some() { "Download" } else { "Open Release Page" };
+                        let mut b = ui.button(label);
+                        if let Some(why) = install::unsupported_reason() {
+                            b = b.on_hover_text(why);
+                        }
+                        if b.clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(r.link()));
+                            close = true;
+                        }
                     }
-                    if r.download.is_some() && ui.button("Release Notes").clicked() {
+                    if ui.button("Release Notes").clicked() {
                         ctx.open_url(egui::OpenUrl::new_tab(&r.page));
                     }
                     if ui.button("Skip This Version").clicked() {
@@ -400,6 +493,13 @@ impl RowcraftApp {
                         close = true;
                     }
                 });
+                if can_install {
+                    if ui.small_button("Download the installer instead").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(r.link()));
+                    }
+                } else if let Some(why) = install::unsupported_reason() {
+                    ui.label(RichText::new(why).color(theme::TEXT_DIM).size(11.0));
+                }
             } else {
                 ui.label(self.update_msg.as_deref().unwrap_or(""));
                 ui.add_space(8.0);
@@ -975,9 +1075,14 @@ impl RowcraftApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(r) = &self.update {
-                            let tip = format!("Rowcraft {} is available", r.version);
-                            let b = egui::Button::new(RichText::new("⬆ Update").color(theme::RUN_GREEN).size(12.0)).frame(false);
+                        if self.update.is_some() || self.staged.is_some() {
+                            let (text, tip) = match (&self.staged, &self.update) {
+                                (Some(st), _) => ("⬆ Restart to Update", format!("Rowcraft {} is ready to install", st.version)),
+                                (None, Some(r)) if self.install_job.is_some() => ("⬆ Updating…", format!("Downloading Rowcraft {}", r.version)),
+                                (None, Some(r)) => ("⬆ Update", format!("Rowcraft {} is available", r.version)),
+                                (None, None) => unreachable!(),
+                            };
+                            let b = egui::Button::new(RichText::new(text).color(theme::RUN_GREEN).size(12.0)).frame(false);
                             if ui.add(b).on_hover_text(tip).clicked() {
                                 self.show_update = true;
                             }
@@ -1992,6 +2097,15 @@ impl RowcraftApp {
 }
 
 impl eframe::App for RowcraftApp {
+    /// A downloaded update is installed once Rowcraft has quit.
+    fn on_exit(&mut self) {
+        if let Some(st) = self.staged.take() {
+            if let Err(e) = install::apply(&st, self.relaunch) {
+                eprintln!("{e}");
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.screenshot_step(&ctx);

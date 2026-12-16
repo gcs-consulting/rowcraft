@@ -51,6 +51,17 @@ VIAddVersionKey "LegalCopyright" ""
 Section "Rowcraft (required)" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
+  ; An update started from Rowcraft runs while the old copy is still closing:
+  ; wait (up to 20 s) until rowcraft.exe can be replaced.
+  StrCpy $R1 0
+  wait_for_exit:
+    ClearErrors
+    Delete "$INSTDIR\rowcraft.exe"
+    IfErrors 0 replaced
+    IntOp $R1 $R1 + 1
+    Sleep 500
+    IntCmp $R1 40 replaced wait_for_exit replaced
+  replaced:
   File "/oname=rowcraft.exe" "${EXE}"
   File "rowcraft.ico"
   WriteUninstaller "$INSTDIR\Uninstall Rowcraft.exe"
@@ -74,6 +85,15 @@ SectionEnd
 Section "Desktop shortcut" SecDesktop
   CreateShortcut "$DESKTOP\Rowcraft.lnk" "$INSTDIR\rowcraft.exe" "" "$INSTDIR\rowcraft.exe" 0
 SectionEnd
+
+; `/S /UPDATE /RELAUNCH` (from Rowcraft's own updater) starts the new version afterwards.
+Function .onInstSuccess
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/RELAUNCH" $1
+  IfErrors +2
+    Exec '"$INSTDIR\rowcraft.exe"'
+FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecMain} "The Rowcraft program and a Start menu shortcut."

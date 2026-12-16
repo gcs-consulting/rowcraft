@@ -3459,7 +3459,7 @@ dependencies = [
 
 [[package]]
 name = "rowcraft"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -3475,6 +3475,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tiberius",
  "tokio",
  "tokio-util",
