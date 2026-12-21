@@ -2,6 +2,7 @@
 //! result/output panel, history and the data source dialog.
 
 use crate::clickhouse::ChSettings;
+use crate::complete;
 use crate::mssql::MsSettings;
 use crate::db::{self, DataSource, Outcome, Param, PgSettings};
 use crate::grid::{Grid, GridAction, NULL_MARK};
@@ -42,6 +43,19 @@ struct Console {
     results: Vec<ResultTab>,
     /// None shows the Output log.
     shown_result: Option<usize>,
+    /// The editor widget's id (known after it was first drawn).
+    editor_id: Option<egui::Id>,
+    /// Open code-completion list.
+    popup: Option<CompletionPopup>,
+}
+
+struct CompletionPopup {
+    comp: complete::Completion,
+    selected: usize,
+    /// Scroll the selected row into view on the next draw.
+    scroll: bool,
+    /// Where the list was drawn last frame (clicks there keep it open).
+    rect: Option<Rect>,
 }
 
 struct TableTab {
@@ -529,7 +543,7 @@ impl RowcraftApp {
         let title = if self.console_counter == 0 { "console".to_string() } else { format!("console_{}", self.console_counter) };
         self.console_counter += 1;
         let caret = text.len();
-        self.tabs.push(Tab::Console(Console { title, source, text, caret, selection: None, results: Vec::new(), shown_result: None }));
+        self.tabs.push(Tab::Console(Console { title, source, text, caret, selection: None, results: Vec::new(), shown_result: None, editor_id: None, popup: None }));
         self.active = self.tabs.len() - 1;
     }
 
@@ -1487,6 +1501,65 @@ impl RowcraftApp {
                 });
             });
         });
+        // Code completion: keys for the open list are taken before the editor sees them.
+        let ctx = ui.ctx().clone();
+        let focused = c.editor_id.map_or(false, |id| ctx.memory(|m| m.has_focus(id)));
+        let mut accept: Option<usize> = None;
+        let mut explicit = false;
+        if focused {
+            if let Some(p) = c.popup.as_mut() {
+                let n = p.comp.items.len();
+                ctx.input_mut(|i| {
+                    if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                        p.selected = (p.selected + 1) % n;
+                        p.scroll = true;
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                        p.selected = (p.selected + n - 1) % n;
+                        p.scroll = true;
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::PageDown) {
+                        p.selected = (p.selected + 8).min(n - 1);
+                        p.scroll = true;
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::PageUp) {
+                        p.selected = p.selected.saturating_sub(8);
+                        p.scroll = true;
+                    }
+                    if i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::Tab) {
+                        accept = Some(p.selected);
+                    }
+                });
+                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                    c.popup = None;
+                }
+            }
+            // Ctrl+Space lists names at the caret (as in the original's basic completion).
+            explicit = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Space));
+        }
+        if let Some(k) = accept {
+            Self::accept_completion(c, k, &ctx);
+        }
+        let flavor = match self.sources.get(c.source) {
+            Some(ds) if ds.is_mssql() => complete::Flavor::Mssql,
+            Some(ds) if ds.is_clickhouse() => complete::Flavor::ClickHouse,
+            Some(ds) if ds.is_server() => complete::Flavor::Postgres,
+            _ => complete::Flavor::Sqlite,
+        };
+        let empty: Vec<db::SchemaInfo> = Vec::new();
+        let catalog = complete::Catalog {
+            schemas: self.sources.get(c.source).map_or(&empty[..], |ds| &ds.schemas[..]),
+            default_schema: self.sources.get(c.source).and_then(|ds| {
+                // SQL Server's names resolve in dbo first.
+                if flavor == complete::Flavor::Mssql && ds.schemas.iter().any(|s| s.name == "dbo") {
+                    Some("dbo".to_string())
+                } else {
+                    ds.default_schema()
+                }
+            }),
+            flavor,
+        };
+        let len_before = c.text.len();
         let current = match &c.selection {
             Some(r) if r.end > r.start => None,
             _ => sql::statement_at(&c.text, c.caret),
@@ -1530,12 +1603,137 @@ impl RowcraftApp {
                         c.caret = char_to_byte(&c.text, cr.primary.index.0);
                         c.selection = if b > a { Some(a..b) } else { None };
                     }
+                    let id = out.response.id;
+                    c.editor_id = Some(id);
+                    Self::update_completion(c, &catalog, explicit, out.response.changed(), c.text.len() > len_before);
+                    let has_focus = ctx.memory(|m| m.has_focus(id));
+                    let over_popup = c.popup.as_ref().and_then(|p| p.rect).zip(ctx.pointer_hover_pos()).map_or(false, |(r, pos)| r.contains(pos));
+                    if !has_focus && !over_popup {
+                        c.popup = None;
+                    }
+                    if let Some(p) = c.popup.as_mut() {
+                        let start_char = c.text[..p.comp.start.min(c.text.len())].chars().count();
+                        let at = out.galley.pos_from_cursor(egui::text::CCursor::new(start_char));
+                        let pos = out.galley_pos + at.left_bottom().to_vec2() + Vec2::new(-6.0, 2.0);
+                        if let Some(k) = Self::completion_list(&ctx, idx, p, pos) {
+                            Self::accept_completion(c, k, &ctx);
+                            ctx.memory_mut(|m| m.request_focus(id));
+                        }
+                    }
                 });
             });
         });
         if run {
             self.run_console(idx);
         }
+    }
+
+    /// Open, refresh or close the completion list after the editor changed.
+    fn update_completion(c: &mut Console, catalog: &complete::Catalog, explicit: bool, changed: bool, grew: bool) {
+        if c.selection.is_some() {
+            c.popup = None;
+            return;
+        }
+        let typed_name_char = c.text[..c.caret.min(c.text.len())]
+            .chars()
+            .next_back()
+            .map_or(false, |ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '"' | '[' | '`'));
+        let refresh = explicit || (changed && (c.popup.is_some() || (grew && typed_name_char)));
+        if refresh {
+            // (Only a row picked with the arrow keys is kept; otherwise the best match is on top.)
+            let previous = c.popup.as_ref().filter(|p| p.selected > 0).and_then(|p| p.comp.items.get(p.selected).map(|i| (p.comp.start, i.label.clone())));
+            c.popup = complete::complete(&c.text, c.caret, catalog, explicit).map(|comp| {
+                // Keep the highlighted name while the same word is being typed.
+                let selected = previous
+                    .filter(|(start, _)| *start == comp.start && !explicit)
+                    .and_then(|(_, l)| comp.items.iter().position(|i| i.label == l))
+                    .unwrap_or(0);
+                CompletionPopup { comp, selected, scroll: true, rect: None }
+            });
+        } else if c.popup.as_ref().map_or(false, |p| p.comp.end != c.caret) {
+            // The caret moved away (click or arrow keys).
+            c.popup = None;
+        }
+    }
+
+    /// Put completion `k` into the text and move the caret after it.
+    fn accept_completion(c: &mut Console, k: usize, ctx: &egui::Context) {
+        let Some(p) = c.popup.take() else { return };
+        let Some(item) = p.comp.items.get(k) else { return };
+        let (start, end) = (p.comp.start, p.comp.end);
+        if end > c.text.len() || start > end || !c.text.is_char_boundary(start) || !c.text.is_char_boundary(end) {
+            return;
+        }
+        c.text.replace_range(start..end, &item.insert);
+        c.caret = start + item.insert.len();
+        c.selection = None;
+        if let Some(id) = c.editor_id {
+            let ci = c.text[..c.caret].chars().count();
+            let mut st = egui::widgets::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(ci))));
+            st.store(ctx, id);
+        }
+        ctx.request_repaint();
+    }
+
+    /// Draw the completion list at `pos`; returns the row that was clicked.
+    fn completion_list(ctx: &egui::Context, idx: usize, p: &mut CompletionPopup, pos: Pos2) -> Option<usize> {
+        let mut clicked = None;
+        let row_h = 21.0;
+        let area = egui::Area::new(egui::Id::unique(("completion", idx))).order(egui::Order::Foreground).fixed_pos(pos).fade_in(false).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).fill(theme::PANEL_BG).stroke(Stroke::new(1.0, theme::HOVER)).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
+                ui.set_width(380.0);
+                egui::ScrollArea::vertical().max_height(row_h * 10.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (i, it) in p.comp.items.iter().enumerate() {
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+                        let painter = ui.painter();
+                        if i == p.selected {
+                            painter.rect_filled(rect, 3.0, theme::ROW_SELECTED);
+                        } else if resp.hovered() {
+                            painter.rect_filled(rect, 3.0, theme::HOVER);
+                        }
+                        let (icon, color) = match it.kind {
+                            complete::ItemKind::Column => ("▪", theme::ICON_COLUMN),
+                            complete::ItemKind::Table => ("▦", theme::ICON_TABLE),
+                            complete::ItemKind::View => ("◫", theme::ICON_VIEW),
+                            complete::ItemKind::Schema => ("▤", theme::ICON_DB),
+                            complete::ItemKind::Alias => ("≡", theme::ICON_TABLE),
+                            complete::ItemKind::Keyword => ("◇", theme::TEXT_DIM),
+                        };
+                        let y = rect.center().y;
+                        painter.text(Pos2::new(rect.min.x + 11.0, y), Align2::CENTER_CENTER, icon, FontId::proportional(12.0), color);
+                        let label_color = if it.kind == complete::ItemKind::Keyword { sql::PALETTE.keyword } else { theme::TEXT_BRIGHT };
+                        let g = painter.text(Pos2::new(rect.min.x + 24.0, y), Align2::LEFT_CENTER, &it.label, FontId::monospace(13.0), label_color);
+                        if !it.detail.is_empty() {
+                            let room = rect.max.x - 8.0 - (g.max.x + 16.0);
+                            let mut detail = it.detail.clone();
+                            // Keep the type/table hint inside the row.
+                            while detail.chars().count() > 3 && detail.chars().count() as f32 * 7.0 > room {
+                                detail.pop();
+                            }
+                            if detail.len() < it.detail.len() {
+                                detail.pop();
+                                detail.push('…');
+                            }
+                            if room > 20.0 {
+                                painter.text(Pos2::new(rect.max.x - 8.0, y), Align2::RIGHT_CENTER, detail, FontId::proportional(12.0), theme::TEXT_DIM);
+                            }
+                        }
+                        if i == p.selected && p.scroll {
+                            resp.scroll_to_me(None);
+                        }
+                        if resp.clicked() {
+                            clicked = Some(i);
+                        }
+                    }
+                });
+                ui.label(RichText::new("⏎ or Tab to insert · Esc to close").color(theme::TEXT_DIM).size(11.0));
+            });
+        });
+        p.scroll = false;
+        p.rect = Some(area.response.rect);
+        clicked
     }
 
     fn results_panel(&mut self, ui: &mut egui::Ui, idx: usize) {
@@ -2058,6 +2256,32 @@ impl RowcraftApp {
         if self.shot_done.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
+        }
+        // ROWCRAFT_SCREENSHOT_TYPE types into the console before the picture, one
+        // character per frame (⏎ Enter, ⇥ Tab, ↓ ↑ arrows, ⌃ Ctrl+Space, ⎋ Esc), so
+        // editor behaviour such as code completion can be checked in a screenshot.
+        if let (Ok(script), Some(Tab::Console(c))) = (std::env::var("ROWCRAFT_SCREENSHOT_TYPE"), self.tabs.get(self.active)) {
+            if let Some(id) = c.editor_id {
+                if self.frame == 30 {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                    let mut st = egui::widgets::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(c.text.chars().count()))));
+                    st.store(ctx, id);
+                }
+                if let Some(ch) = (self.frame as usize).checked_sub(40).and_then(|n| script.chars().nth(n)) {
+                    let key = |key: Key, modifiers: Modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+                    let ev = match ch {
+                        '⏎' => key(Key::Enter, Modifiers::NONE),
+                        '⇥' => key(Key::Tab, Modifiers::NONE),
+                        '↓' => key(Key::ArrowDown, Modifiers::NONE),
+                        '↑' => key(Key::ArrowUp, Modifiers::NONE),
+                        '⎋' => key(Key::Escape, Modifiers::NONE),
+                        '⌃' => key(Key::Space, Modifiers::CTRL),
+                        _ => egui::Event::Text(ch.to_string()),
+                    };
+                    ctx.input_mut(|i| i.events.push(ev));
+                }
+            }
         }
         if self.frame == SCREENSHOT_FRAME {
             let done = self.shot_done.clone();

@@ -134,7 +134,7 @@ pub fn statement_at(text: &str, caret: usize) -> Option<std::ops::Range<usize>> 
         .cloned()
 }
 
-const KEYWORDS: &[&str] = &[
+pub const KEYWORDS: &[&str] = &[
     "select", "from", "where", "and", "or", "not", "insert", "into", "values", "update", "set",
     "delete", "create", "table", "view", "index", "unique", "primary", "key", "foreign",
     "references", "drop", "alter", "add", "column", "rename", "to", "as", "on", "join", "left",

@@ -7,6 +7,7 @@
 
 mod app;
 mod clickhouse;
+mod complete;
 mod db;
 mod grid;
 mod install;

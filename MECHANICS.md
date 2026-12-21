@@ -57,6 +57,19 @@ setup runs with `/S /UPDATE /RELAUNCH` on Windows, waiting until `rowcraft.exe` 
 Running from the disk image, a translocated copy or Linux falls back to opening the download. The ⟳ toolbar button checks on demand. `ROWCRAFT_NO_UPDATE_CHECK` turns the automatic
 check off; screenshots never check.
 
+Code completion (added later, all **estimated** design choices): the console offers
+schema (ClickHouse: database), table/view and column names of its data source, the
+statement's aliases and SQL keywords. It opens while a name is typed or after `.`, and
+Ctrl+Space opens it anywhere. `alias.` / `table.` / `schema.table.` list that table's
+columns, `schema.` its tables; after FROM/JOIN/INTO/UPDATE tables come first, in
+SELECT/WHERE/ON/SET/… the columns of the statement's tables come first (with their
+table when several are used). Matching ignores case: a name starting with the typed text
+ranks first, then a name with a `_part` starting with it, then one containing it; up to
+60 entries, 10 visible. ↑/↓ choose, Enter or Tab insert, Esc closes. Names that need it
+are quoted the dialect's way ("…", […] for SQL Server, `…` for ClickHouse; PostgreSQL also
+quotes names with capitals); keywords follow the case being typed. No suggestions inside
+strings or comments.
+
 Scope: this Rust version connects to SQLite files, PostgreSQL servers, ClickHouse
 servers and SQL Server (the original uses Java JDBC drivers for dozens of engines). ClickHouse is reached
 over its HTTP interface; its databases appear as schemas, its table grids are read-only

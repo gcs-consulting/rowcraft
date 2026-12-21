@@ -29,6 +29,10 @@
     {"name": "clickhouse transactions", "group": "transactions", "value": false, "estimated": true},
     {"name": "saved connections file", "group": "connection", "value": "<settings folder>/Rowcraft/connections.json (no passwords)", "estimated": true},
     {"name": "password storage", "group": "connection", "value": "system keychain, service \"Rowcraft\", account \"connection:<id>\"", "estimated": true},
-    {"name": "saved servers connect at startup", "group": "connection", "value": false, "estimated": true}
+    {"name": "saved servers connect at startup", "group": "connection", "value": false, "estimated": true},
+    {"name": "completion shortcut", "group": "controls", "value": "Ctrl+Space (also opens while typing a name or after '.')", "estimated": true},
+    {"name": "completion accept keys", "group": "controls", "value": "Enter / Tab (Esc closes)", "estimated": true},
+    {"name": "completion list size", "group": "editor", "value": 60, "estimated": true},
+    {"name": "completion visible rows", "group": "editor", "value": 10, "estimated": true}
   ]
 }
